@@ -340,6 +340,101 @@ class Qwen2_5_VisionTransformerPretrainedModel(Qwen2_5_VLPreTrainedModel):
 class Qwen2_5_VLModelOutputWithPast(Qwen2VLModelOutputWithPast):
     pass
 
+class Qwen2_5_VLVisionEncoder(Qwen2_5_VLPreTrainedModel):
+    """Qwen2_5_VLVisionEncoder A wrapper to Qwen2_5_VisionTransformer. It contains only vision part of Qwen2_5_VLModel.
+
+    Should be used when only vision encoder is needed or when the model is split into vision encoder and language model, deployed on different devices.
+    """
+    base_model_prefix = ""
+    _checkpoint_conversion_mapping = {"^model": "language_model"}
+    # Reference: fix gemma3 grad acc #37208
+    accepts_loss_kwargs = False
+    config: Qwen2_5_VLConfig
+    _no_split_modules = ["Qwen2_5_VLDecoderLayer", "Qwen2_5_VLVisionBlock"]
+    
+    def __init__(self, config: Qwen2_5_VLConfig):
+        super().__init__(config)
+        self.visual = Qwen2_5_VisionTransformerPretrainedModel._from_config(config.vision_config)
+        print(config.vision_config)
+
+        # Initialize weights and apply final processing
+        self.post_init()
+        
+    def get_input_embeddings(self):
+        return self.visual.get_input_embeddings()
+    
+    def set_input_embeddings(self, value):
+        self.visual.set_input_embeddings(value)
+        
+    def get_video_features(
+        self,
+        pixel_values_videos: torch.FloatTensor,
+        video_grid_thw: Optional[torch.LongTensor] = None,
+    ) -> torch.FloatTensor:
+        """get_video_features Encodes videos into continous embeddings that can be fed into language model.
+
+
+        Parameters
+        ----------
+        pixel_values_videos : torch.FloatSensor
+            The tensors corresponding to the input videos. shape (batch_size, num_channels, image_size, image_size).
+        image_grid_thw : Optional[torch.LongTensor], optional
+            The temporal, height and width of feature shape of each video in LLM. Shape (num_videos, 3).
+
+        Returns
+        -------
+        torch.FloatTensor
+            The video features. shape (batch_size, num_tokens, hidden_dim).
+        """
+        
+        pixel_values_videos = pixel_values_videos.type(self.visual.dtype)
+        video_embeds = self.visual(pixel_values_videos, grid_thw=video_grid_thw)
+        split_sizes = (video_grid_thw.prod(-1) // self.visual.spatial_merge_size**2).tolist()
+        video_embeds = torch.split(video_embeds, split_sizes)
+        return video_embeds
+    
+    def get_image_features(self, pixel_values: torch.FloatTensor, image_grid_thw: Optional[torch.LongTensor] = None):
+        """get_image_features Encodes images into continous embeddings that can be fed into language model.
+
+        Parameters
+        ----------
+        pixel_values : torch.FloatTensor
+            The tensors corresponding to the input images. shape (batch_size, num_channels, image_size, image_size).
+        image_grid_thw : Optional[torch.LongTensor], optional
+            The temporal, height and width of feature shape of each image in LLM. Shape (num_images, 3).
+        Returns
+        -------
+        torch.FloatTensor
+            The image features. shape (batch_size, num_tokens, hidden_dim).
+        """
+        pixel_values = pixel_values.type(self.visual.dtype)
+        image_embeds = self.visual(pixel_values, grid_thw=image_grid_thw)
+        split_sizes = (image_grid_thw.prod(-1) // self.visual.spatial_merge_size**2).tolist()
+        image_embeds = torch.split(image_embeds, split_sizes)
+        return image_embeds
+    
+
+    def forward(
+        self,
+        pixel_values: Optional[torch.Tensor] = None,
+        pixel_values_videos: Optional[torch.FloatTensor] = None,
+        image_grid_thw: Optional[torch.LongTensor] = None,
+        video_grid_thw: Optional[torch.LongTensor] = None
+    ) -> Union[tuple, Qwen2_5_VLModelOutputWithPast]:
+        
+        embeds = None
+        if pixel_values is None and pixel_values_videos is None:
+            raise ValueError("You must specify at least one of pixel_values and pixel_values_videos")
+        
+        if pixel_values is not None:
+            embeds = self.get_image_features(pixel_values, image_grid_thw=image_grid_thw)
+        
+        if pixel_values_videos is not None:
+            embeds = self.get_video_features(pixel_values_videos, video_grid_thw=video_grid_thw)
+            
+        return embeds            
+
+
 
 class Qwen2_5_VLModel(Qwen2VLModel):
     config: Qwen2_5_VLConfig
@@ -568,6 +663,9 @@ class Qwen2_5_VLModel(Qwen2VLModel):
             The time interval (in seconds) for each grid along the temporal dimension in the 3D position IDs.
         """
 
+        # Determine whether to return attention weights and hidden states.
+        # If the user provides a value for these arguments during the function call, use it.
+        # Otherwise, fall back to the default setting specified in the model's configuration (`self.config`).
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -579,20 +677,40 @@ class Qwen2_5_VLModel(Qwen2VLModel):
 
         if pixel_values is not None:
             image_embeds = self.get_image_features(pixel_values, image_grid_thw)
+            # image_embeds here is the output of vision encoder.
             image_embeds = torch.cat(image_embeds, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
             image_mask, _ = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
             )
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+            # Now inputs_embeds is the mixed embedding of text and image tokens.
 
         if pixel_values_videos is not None:
             video_embeds = self.get_video_features(pixel_values_videos, video_grid_thw)
+            # video_embeds here is the output of vision encoder.
+
             video_embeds = torch.cat(video_embeds, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
             _, video_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, video_features=video_embeds
             )
             inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
-
+            # inputs_embeds is the mixed embedding of text and video tokens.
+        # depending on phase this is.
+        # 1. vision token prefill: the inputs_embeds has the shape of (batch_size, vision_token_len + mask, hidden_dim)
+        # 2. text token prefill: the inputs_embeds has the shape of (batch_size, 1, hidden_dim)
+        
+        # position_ids represents the rope index for each token in the sequence.
+        # Right after the vision encoder output and the text prompt are concatenated, it will look something like this
+        # tensor([[[  0,   1,   2,  ..., 548, 549, 550]],
+        #         [[  0,   1,   2,  ...,  54,  55,  56]],
+        #         [[  0,   1,   2,  ...,  54,  55,  56]],
+        #         [[  0,   1,   2,  ...,  54,  55,  56]]], device='cuda:0') torch.Size([4, 1, 551])
+        # After the text token is added, it will look like this
+        # tensor([[[551]],
+        #         [[ 57]],
+        #         [[ 57]],
+        #         [[ 57]]], device='cuda:0') torch.Size([4, 1, 1])
+        
         if position_ids is None:
             # Calculate RoPE index once per generation in the pre-fill stage only.
             # When compiling, we can't check tensor values thus we check only input length
@@ -626,6 +744,7 @@ class Qwen2_5_VLModel(Qwen2VLModel):
                 delta = delta.repeat_interleave(batch_size // delta.shape[0], dim=1)
                 position_ids = position_ids + delta.to(position_ids.device)
 
+        # Generate the next token (the language model part)
         outputs = self.language_model(
             input_ids=None,
             position_ids=position_ids,
@@ -723,12 +842,19 @@ class Qwen2_5_VLForConditionalGeneration(Qwen2VLForConditionalGeneration):
         >>> tokenizer.batch_decode(generate_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
         "The image shows a street scene with a red stop sign in the foreground. In the background, there is a large red gate with Chinese characters ..."
         ```"""
-
+        
+        # Determine whether to return attention weights and hidden states.
+        # If the user provides a value for these arguments during the function call, use it.
+        # Otherwise, fall back to the default setting specified in the model's configuration (`self.config`).
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
 
+        # The core of the computation happens in the underlying `self.model` (an instance of `Qwen2_5_VLModel`).
+        # This base model handles the complex task of processing both text and vision inputs,
+        # running them through the vision encoder (if applicable) and the transformer decoder layers.
+        # It returns a rich output object containing the final hidden states, key-value cache for generation, and other optional data.
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,
@@ -747,19 +873,39 @@ class Qwen2_5_VLForConditionalGeneration(Qwen2VLForConditionalGeneration):
             cache_position=cache_position,
             **kwargs,
         )
-
+        # print("Hidden shape of Qwen2_5_VLForConditionalGeneration", outputs[0].shape)
+        
+        # Extract the last hidden state tensor from the base model's output.
+        # This tensor has the shape `(batch_size, sequence_length, hidden_size)` and represents
+        # the final feature representation for each token before the prediction layer.
         hidden_states = outputs[0]
 
-        # Only compute necessary logits, and do not upcast them to float if we are not computing the loss
+        # --- 3. Compute Logits for Next Token Prediction ---
+        # This section is an important optimization for efficient text generation.
+        # Instead of calculating logits for every token in the sequence, which can be computationally expensive,
+        # we only compute them for the tokens we intend to predict from.
+        # The `logits_to_keep` argument controls this. For example, during autoregressive generation,
+        # we only need the logits for the very LAST token in the sequence to predict the next one. In this
+        # case, `logits_to_keep` would be `1`, and `slice_indices` would become `slice(-1, None)`.
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        
+        # Pass the (potentially sliced) hidden states through the language modeling head (`lm_head`).
+        # The lm_head is typically a single linear layer that projects the `hidden_size` dimension
+        # to the `vocab_size`, producing the final, unnormalized log probabilities (logits) for each token in the vocabulary.
         logits = self.lm_head(hidden_states[:, slice_indices, :])
 
+        # --- 4. Calculate Loss for Training ---
         loss = None
+        # If `labels` (i.e., the ground-truth token IDs) are provided, this indicates the model is in training mode.
         if labels is not None:
+            # We then compute the language modeling loss (e.g., Cross-Entropy Loss).
             loss = self.loss_function(
                 logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
             )
 
+        # --- 5. Package and Return Outputs ---
+        # Finally, all the computed outputs are packaged into a dedicated dataclass, `Qwen2_5_VLCausalLMOutputWithPast`.
+        # This structured output is convenient because its attributes can be accessed by name (e.g., `outputs.logits`).
         return Qwen2_5_VLCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
@@ -1034,4 +1180,5 @@ __all__ = [
     "Qwen2_5_VLPreTrainedModel",
     "Qwen2_5_VLProcessor",
     "Qwen2_5_VLTextModel",  # noqa: F822
+    "Qwen2_5_VLVisionEncoder",
 ]
